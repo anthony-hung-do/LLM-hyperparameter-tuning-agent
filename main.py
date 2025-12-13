@@ -3,43 +3,56 @@ import json
 from contextlib import redirect_stdout
 from io import StringIO
 from typing import Any, Callable, TypedDict
-
+import os
 from anthropic import AsyncAnthropic
 from anthropic.types import MessageParam, ToolUnionParam
 
+from tools.read_paper_tool import read_paper_tool_description, read_paper_tool
+from tools.read_code_and_optimize_tool import read_code_and_optimize_description, read_code_and_optimize_tool
 
-class PythonExpressionToolResult(TypedDict):
-    result: Any
-    error: str | None
+from pathlib import Path
+
+# environment variables
+from dotenv import load_dotenv
+load_dotenv(override=True)
+
+BASEDIR = Path(__file__).parent.resolve()
+
+# import logging and create a logger that log to both console and file
+import logging
+# 1. Get a logger instance
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)  # Set the logger's level to DEBUG
+# 2. Create a console handler
+console_handler = logging.StreamHandler()
+console_handler.setLevel(logging.INFO)  # Set console handler's level to INFO
+# 3. Create a file handler
+file_handler = logging.FileHandler(Path('logs') / 'main.log')
+file_handler.setLevel(logging.INFO)  # Set file handler's level to DEBUG
+# 4. Create a formatter
+formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+# 5. Set formatter for handlers
+console_handler.setFormatter(formatter)
+file_handler.setFormatter(formatter)
+# 6. Add handlers to the logger
+logger.addHandler(console_handler)
+logger.addHandler(file_handler)
+
+# constants
+READ_PAPER_TOOL_NAME = "read_paper"
+READ_CODE_AND_OPTIMIZE_TOOL_NAME = "read_code_and_optimize"
+MAX_STEPS = 5
+MODEL = os.getenv("LLM_MODEL_SMALL")
+VERBOSE = True
 
 
-class SubmitAnswerToolResult(TypedDict):
-    answer: Any
-    submitted: bool
-
-
-def python_expression_tool(expression: str) -> PythonExpressionToolResult:
-    """
-    Tool that evaluates Python expressions using exec.
-    Use print(...) to emit output; stdout will be captured and returned.
-    """
-    try:
-        namespace = {}
-        stdout = StringIO()
-        with redirect_stdout(stdout):
-            exec(expression, namespace, namespace)
-        return {"result": stdout.getvalue(), "error": None}
-    except KeyboardInterrupt:
-        raise
-    except Exception as e:
-        return {"result": None, "error": str(e)}
-
-
-def submit_answer_tool(answer: Any) -> SubmitAnswerToolResult:
-    """
-    Tool for submitting the final answer.
-    """
-    return {"answer": answer, "submitted": True}
+def extract_question_from_prompt(prompt: str) -> str:
+    """Extract the question from the prompt if it's in <question> tags."""
+    import re
+    match = re.search(r'<question>(.*?)</question>', prompt, re.DOTALL)
+    if match:
+        return match.group(1).strip()
+    return "What parameters should be tuned to prevent overfitting?"
 
 
 async def run_agent_loop(
@@ -47,7 +60,7 @@ async def run_agent_loop(
     tools: list[ToolUnionParam],
     tool_handlers: dict[str, Callable[..., Any]],
     max_steps: int = 20,
-    model: str = "claude-3-5-haiku-latest",
+    model: str = MODEL,
     verbose: bool = True,
 ) -> Any | None:
     """
@@ -98,26 +111,41 @@ async def run_agent_loop(
                     tool_input = content.input
 
                     # Call the appropriate tool handler
-                    if tool_name == "python_expression":
-                        assert (
-                            isinstance(tool_input, dict) and "expression" in tool_input
-                        )
+                    if tool_name == READ_PAPER_TOOL_NAME:
+                        assert isinstance(tool_input, dict) and "paper_name" in tool_input
+                        # Extract question from tool_input or from prompt context
+                        question = tool_input.get("question")
+                        if not question:
+                            question = extract_question_from_prompt(prompt)
                         if verbose:
                             print("\nInput:")
                             print("```")
-                            for line in tool_input["expression"].split("\n"):
-                                print(f"{line}")
+                            print(f"paper_name: {tool_input['paper_name']}")
+                            print(f"question: {question}")
                             print("```")
-                        result = handler(tool_input["expression"])
+                        result = handler(paper_name=tool_input["paper_name"], question=question)
                         if verbose:
                             print("\nOutput:")
                             print("```")
                             print(result)
                             print("```")
-                    elif tool_name == "submit_answer":
-                        assert isinstance(tool_input, dict) and "answer" in tool_input
-                        result = handler(tool_input["answer"])
-                        submitted_answer = result["answer"]
+                    elif tool_name == READ_CODE_AND_OPTIMIZE_TOOL_NAME:
+                        assert isinstance(tool_input, dict) and "code_file_name" in tool_input
+                        # Parameters might be missing, use empty string as default
+                        parameters = tool_input.get("parameters", "")
+                        if verbose:
+                            print("\nInput:")
+                            print("```")
+                            print(f"code_file_name: {tool_input['code_file_name']}")
+                            print(f"parameters: {parameters}")
+                            print("```")
+                        result = handler(code_file_name=tool_input["code_file_name"], parameters=parameters)
+                        submitted_answer = result if isinstance(result, str) else result.get("code_file_name", "Code optimized")
+                        if verbose:
+                            print("\nOutput:")
+                            print("```")
+                            print(result)
+                            print("```")
                     else:
                         # Generic handler call
                         result = (
@@ -187,41 +215,28 @@ async def run_single_test(
 
 
 async def main(concurrent: bool = True):
-    tools: list[ToolUnionParam] = [
-        {
-            "name": "python_expression",
-            "description": "Evaluates a Python expression",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "expression": {
-                        "type": "string",
-                        "description": "Will be passed to exec(). Use print() to output something. Returns stdout. ",
-                    }
-                },
-                "required": ["expression"],
-            },
-        },
-        {
-            "name": "submit_answer",
-            "description": "Submit the final answer",
-            "input_schema": {
-                "type": "object",
-                "properties": {"answer": {"description": "The final answer to submit"}},
-                "required": ["answer"],
-            },
-        },
+    tools_description: list[ToolUnionParam] = [
+        read_paper_tool_description,
+        read_code_and_optimize_description,
     ]
 
     tool_handlers = {
-        "python_expression": python_expression_tool,
-        "submit_answer": submit_answer_tool,
+        "read_paper": read_paper_tool,
+        "read_code_and_optimize": read_code_and_optimize_tool,
     }
 
     # Run the test 10 times and track success rate
-    num_runs = 10
-    expected_answer = 8769
-    prompt = "Calculate (2^10 + 3^5) * 7 - 100. Use the python_expression tool and then submit the answer."
+    num_runs = 2
+    question = "What parameters should be tuned to prevent overfittingin the docformer paper?"
+    expected_answer = "Code optimized"
+
+    # Load prompt from prompt/prompt.md
+    # TODO: use jinja2 template to customize prompt with variables
+    prompt_path = BASEDIR / "prompt" / "prompt.md"
+    with open(prompt_path, "r") as f:
+        prompt = f.read()
+
+    prompt += f"\n<question>{question}</question>"   
 
     execution_mode = "concurrently" if concurrent else "sequentially"
     print(f"Running {num_runs} test iterations {execution_mode}...")
@@ -233,7 +248,7 @@ async def main(concurrent: bool = True):
             run_id=i + 1,
             num_runs=num_runs,
             prompt=prompt,
-            tools=tools,
+            tools=tools_description,
             tool_handlers=tool_handlers,
             expected_answer=expected_answer,
             verbose=False,
@@ -271,3 +286,5 @@ async def main(concurrent: bool = True):
 if __name__ == "__main__":
     # Set to True for concurrent execution, False for sequential execution
     asyncio.run(main(concurrent=True))
+
+ 
