@@ -4,8 +4,12 @@ You are a Machine Learning Resarcher.
 - Always use the exact paper name from 
 
 <papers>
+    <paper paper_name="beit" code_file_name="beit">
     <paper paper_name="docformer" code_file_name="docformer">
+    <paper paper_name="docxclassifier" code_file_name="docxclassifier">
+    <paper paper_name="layoutmlv3" code_file_name="layoutmlv3">
     <paper paper_name="lilt" code_file_name="lilt">
+    <paper paper_name="structextv2" code_file_name="structextv2">
     <paper paper_name="tilt" code_file_name="tilt">
 <papers>
 

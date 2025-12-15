@@ -1,3 +1,8 @@
 test_case_id,question,target_parameters
-1,"What parameters should be tuned to prevent overfitting in the docformer paper?","dropout"
-2,"What parameters should be tuned to improve training speed in the tilt paper?",""
+1,"What parameters should be tuned to prevent overfitting in the beit paper?","['Learning rate', 'Weight decay', 'Dropout', 'stochastic depth']"
+2,"What parameters should be tuned to prevent overfitting in the docformer paper?","['Learning rate', 'Gradient Clipping', 'Weight decay', 'Dropout', 'Masking percentage']"
+3,"What parameters should be tuned to prevent overfitting in the docxclassifier paper?","['Stochastic Depth dropout', 'Label Smoothing', 'Exponential Moving Average (EMA)', 'Learning rate']"
+4,"What parameters should be tuned to prevent overfitting in the layoutmlv3 paper?","['Learning rate', 'Weight decay', 'masking ratio']"
+5,"What parameters should be tuned to prevent overfitting in the lilt paper?","['learning_rate', 'weight_decay', 'slow_down_ratio', 'batch_size', 'dropout_rate', 'masking_ratio']"
+6,"What parameters should be tuned to prevent overfitting in the structextv2 paper?","['masking ratio', 'label smoothing', 'data augmentation methods', 'learning rate', 'batch size', 'weight decay', 'dropout rate']"
+7,"What parameters should be tuned to improve training speed in the tilt paper?","['batch_size', 'learning_rate', 'number_of_training_steps', 'number_of_epochs', 'optimizer_type', 'scheduler_type', 'decoder_depth']"

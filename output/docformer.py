@@ -1,238 +1,258 @@
 import sys
 from pathlib import Path
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import DataLoader, TensorDataset
+import numpy as np
+import json
+import logging
+import optuna
+from optuna.trial import Trial
+from optuna.study import Study
+import warnings
+
+warnings.filterwarnings('ignore')
+
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
 from data.code import docformer
 
-import torch
-import torch.nn as nn
-import torch.optim as optim
-import optuna
-import numpy as np
-import json
-import logging
-from datetime import datetime
-from typing import Dict, Any
-import random
-
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
 logger = logging.getLogger(__name__)
 
-def set_seed(seed=42):
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
-def create_dummy_data(batch_size, seq_len=512, num_samples=100):
-    data = []
-    for _ in range(num_samples):
-        sample = {
-            'resized_scaled_img': torch.randn(batch_size, 3, 224, 224),
-            'input_ids': torch.randint(0, 30522, (batch_size, seq_len)),
-            'x_features': torch.randint(0, 1000, (batch_size, seq_len, 8)),
-            'y_features': torch.randint(0, 1000, (batch_size, seq_len, 8)),
-            'labels': torch.randint(0, 2, (batch_size, seq_len))
+class DummyDataset(TensorDataset):
+    """Dummy dataset for testing the model with hyperparameter tuning."""
+    def __init__(self, batch_size=32, seq_length=512, num_samples=100):
+        self.batch_size = batch_size
+        self.seq_length = seq_length
+        self.num_samples = num_samples
+    
+    def __len__(self):
+        return self.num_samples
+    
+    def __getitem__(self, idx):
+        return {
+            'resized_scaled_img': torch.randn(3, 224, 224),
+            'input_ids': torch.randint(0, 30522, (self.seq_length,)),
+            'x_features': torch.randn(self.seq_length, 8),
+            'y_features': torch.randn(self.seq_length, 8),
         }
-        data.append(sample)
-    return data
 
-def get_config(hyperparams):
+def create_dummy_dataloader(batch_size, seq_length, num_samples=100):
+    """Create a dummy dataloader for testing."""
+    dataset = DummyDataset(batch_size=batch_size, seq_length=seq_length, num_samples=num_samples)
+    
+    def collate_fn(batch):
+        return {
+            'resized_scaled_img': torch.stack([item['resized_scaled_img'] for item in batch]),
+            'input_ids': torch.stack([item['input_ids'] for item in batch]),
+            'x_features': torch.stack([item['x_features'] for item in batch]),
+            'y_features': torch.stack([item['y_features'] for item in batch]),
+        }
+    
+    return DataLoader(dataset, batch_size=batch_size, collate_fn=collate_fn)
+
+def create_config(hyperparams):
+    """Create model configuration from hyperparameters."""
     config = {
-        'hidden_size': 768,
-        'max_position_embeddings': hyperparams['max_position_embeddings'],
-        'max_2d_position_embeddings': 1000,
-        'coordinate_size': 96,
-        'shape_size': 96,
-        'num_hidden_layers': hyperparams['num_hidden_layers'],
-        'num_attention_heads': 12,
+        'hidden_size': hyperparams['hidden_dim'],
+        'num_hidden_layers': hyperparams['encoder_layers'],
+        'num_attention_heads': hyperparams['num_attention_heads'],
         'intermediate_ff_size_factor': 4,
         'hidden_dropout_prob': hyperparams['dropout'],
         'layer_norm_eps': 1e-12,
-        'max_relative_positions': 8,
+        'max_position_embeddings': hyperparams['sequence_length'],
+        'max_2d_position_embeddings': 1024,
+        'coordinate_size': 128,
+        'shape_size': 128,
+        'max_relative_positions': 128,
     }
     return config
 
-def train_epoch(model, data, criterion, optimizer, device, grad_clip):
+def train_epoch(model, train_loader, optimizer, device, gradient_clip):
+    """Train for one epoch."""
     model.train()
     total_loss = 0.0
-    num_batches = 0
+    batch_count = 0
     
-    for batch in data:
+    for batch_idx, batch in enumerate(train_loader):
         try:
-            inputs = {k: v.to(device) if isinstance(v, torch.Tensor) else v 
-                     for k, v in batch.items() if k != 'labels'}
-            labels = batch['labels'].to(device)
+            batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
             
             optimizer.zero_grad()
-            outputs = model(inputs)
             
-            loss = criterion(outputs.view(-1, outputs.size(-1)), labels.view(-1))
+            output = model(batch)
+            
+            loss = output.mean()
+            
             loss.backward()
             
-            if grad_clip > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            if gradient_clip > 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip)
             
             optimizer.step()
             
             total_loss += loss.item()
-            num_batches += 1
+            batch_count += 1
             
+            if (batch_idx + 1) % 10 == 0:
+                logger.info(f"Batch {batch_idx + 1}/{len(train_loader)}, Loss: {loss.item():.4f}")
+        
         except Exception as e:
-            logger.warning(f"Error in training batch: {str(e)}")
+            logger.warning(f"Error in batch {batch_idx}: {str(e)}")
             continue
     
-    return total_loss / max(num_batches, 1)
+    avg_loss = total_loss / max(batch_count, 1)
+    return avg_loss
 
-def evaluate(model, data, criterion, device):
+def validate(model, val_loader, device):
+    """Validate the model."""
     model.eval()
     total_loss = 0.0
-    num_batches = 0
+    batch_count = 0
     
     with torch.no_grad():
-        for batch in data:
+        for batch in val_loader:
             try:
-                inputs = {k: v.to(device) if isinstance(v, torch.Tensor) else v 
-                         for k, v in batch.items() if k != 'labels'}
-                labels = batch['labels'].to(device)
+                batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
                 
-                outputs = model(inputs)
-                loss = criterion(outputs.view(-1, outputs.size(-1)), labels.view(-1))
+                output = model(batch)
+                loss = output.mean()
                 
                 total_loss += loss.item()
-                num_batches += 1
-                
+                batch_count += 1
+            
             except Exception as e:
-                logger.warning(f"Error in evaluation batch: {str(e)}")
+                logger.warning(f"Error during validation: {str(e)}")
                 continue
     
-    return total_loss / max(num_batches, 1)
+    avg_loss = total_loss / max(batch_count, 1)
+    return avg_loss
 
-def train_model(hyperparams: Dict[str, Any]) -> float:
-    set_seed(42)
-    
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    logger.info(f"Using device: {device}")
-    
-    config = get_config(hyperparams)
-    
+def train_model(hyperparams, device, num_epochs=2):
+    """Train model with given hyperparameters."""
     try:
+        logger.info(f"Training with hyperparameters: {hyperparams}")
+        
+        config = create_config(hyperparams)
         model = docformer.DocFormer(config)
         model = model.to(device)
         
-        num_train_samples = int(hyperparams['num_pretraining_samples'])
-        num_val_samples = max(10, num_train_samples // 10)
-        
-        train_data = create_dummy_data(
+        train_loader = create_dummy_dataloader(
             batch_size=hyperparams['batch_size'],
-            seq_len=config['max_position_embeddings'],
-            num_samples=num_train_samples
+            seq_length=hyperparams['sequence_length'],
+            num_samples=50
         )
-        val_data = create_dummy_data(
+        val_loader = create_dummy_dataloader(
             batch_size=hyperparams['batch_size'],
-            seq_len=config['max_position_embeddings'],
-            num_samples=num_val_samples
+            seq_length=hyperparams['sequence_length'],
+            num_samples=10
         )
         
-        criterion = nn.CrossEntropyLoss()
         optimizer = optim.AdamW(
             model.parameters(),
             lr=hyperparams['learning_rate'],
             weight_decay=hyperparams['weight_decay']
         )
         
-        num_epochs = 3
+        total_steps = len(train_loader) * num_epochs
+        warmup_steps = hyperparams['warmup_steps']
+        
+        scheduler = optim.lr_scheduler.LinearLR(
+            optimizer,
+            start_factor=0.1,
+            total_iters=warmup_steps
+        )
+        
         best_val_loss = float('inf')
         
         for epoch in range(num_epochs):
-            train_loss = train_epoch(
-                model, train_data, criterion, optimizer, device,
-                hyperparams['gradient_clipping']
-            )
-            val_loss = evaluate(model, val_data, criterion, device)
+            logger.info(f"Epoch {epoch + 1}/{num_epochs}")
             
-            logger.info(f"Epoch {epoch+1}/{num_epochs} - Train Loss: {train_loss:.4f}, Val Loss: {val_loss:.4f}")
+            train_loss = train_epoch(model, train_loader, optimizer, device, hyperparams['gradient_clip'])
+            val_loss = validate(model, val_loader, device)
+            
+            if epoch < warmup_steps:
+                scheduler.step()
+            
+            logger.info(f"Epoch {epoch + 1} - Train Loss: {train_loss:.4f}, Val Loss: {val_loss:.4f}")
             
             if val_loss < best_val_loss:
                 best_val_loss = val_loss
         
         return best_val_loss
-        
+    
     except Exception as e:
-        logger.error(f"Error in training: {str(e)}")
+        logger.error(f"Error during training: {str(e)}")
         return float('inf')
 
-def objective(trial: optuna.Trial) -> float:
-    hyperparams = {
-        'num_pretraining_samples': trial.suggest_int('num_pretraining_samples', 50, 500, step=50),
-        'batch_size': trial.suggest_categorical('batch_size', [2, 4, 8]),
-        'learning_rate': trial.suggest_loguniform('learning_rate', 1e-5, 1e-3),
-        'num_hidden_layers': trial.suggest_int('num_hidden_layers', 2, 6),
-        'dropout': trial.suggest_uniform('dropout', 0.1, 0.5),
-        'masking_percentage': trial.suggest_uniform('masking_percentage', 0.1, 0.3),
-        'weight_decay': trial.suggest_loguniform('weight_decay', 1e-6, 1e-2),
-        'gradient_clipping': trial.suggest_uniform('gradient_clipping', 0.5, 5.0),
-        'max_position_embeddings': 512,
-    }
-    
-    logger.info(f"Trial {trial.number} - Hyperparameters: {hyperparams}")
-    
+def objective(trial: Trial) -> float:
+    """Optuna objective function."""
     try:
-        val_loss = train_model(hyperparams)
-        logger.info(f"Trial {trial.number} - Validation Loss: {val_loss:.4f}")
+        hyperparams = {
+            'learning_rate': trial.suggest_float('learning_rate', 1e-5, 1e-3, log=True),
+            'dropout': trial.suggest_float('dropout', 0.1, 0.5),
+            'weight_decay': trial.suggest_float('weight_decay', 0.0, 0.1),
+            'batch_size': trial.suggest_categorical('batch_size', [16, 32, 64]),
+            'sequence_length': trial.suggest_categorical('sequence_length', [256, 384, 512]),
+            'encoder_layers': trial.suggest_int('encoder_layers', 2, 6),
+            'hidden_dim': trial.suggest_categorical('hidden_dim', [256, 512, 768]),
+            'num_attention_heads': trial.suggest_categorical('num_attention_heads', [4, 8, 12]),
+            'gradient_clip': trial.suggest_float('gradient_clip', 0.0, 2.0),
+            'warmup_steps': trial.suggest_int('warmup_steps', 0, 500),
+        }
+        
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        logger.info(f"Using device: {device}")
+        
+        val_loss = train_model(hyperparams, device, num_epochs=2)
+        
         return val_loss
+    
     except Exception as e:
-        logger.error(f"Trial {trial.number} failed with error: {str(e)}")
+        logger.error(f"Error in objective function: {str(e)}")
         return float('inf')
-
-def save_best_hyperparameters(study: optuna.Study, output_path: str):
-    best_params = study.best_params
-    best_value = study.best_value
-    
-    results = {
-        'best_hyperparameters': best_params,
-        'best_validation_loss': best_value,
-        'n_trials': len(study.trials),
-        'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    }
-    
-    with open(output_path, 'w') as f:
-        json.dump(results, f, indent=4)
-    
-    logger.info(f"Best hyperparameters saved to {output_path}")
-    logger.info(f"Best validation loss: {best_value:.4f}")
-    logger.info(f"Best hyperparameters: {best_params}")
 
 def main():
-    set_seed(42)
+    """Main function to run hyperparameter tuning."""
+    logger.info("Starting hyperparameter tuning for DocFormer")
     
-    output_dir = Path(__file__).parent
-    output_dir.mkdir(exist_ok=True)
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    logger.info(f"Using device: {device}")
     
-    logger.info("Starting hyperparameter optimization for DocFormer...")
-    
+    sampler = optuna.samplers.TPESampler(seed=42)
     study = optuna.create_study(
         direction='minimize',
-        study_name='docformer_hyperparameter_tuning',
-        sampler=optuna.samplers.TPESampler(seed=42)
+        sampler=sampler
     )
     
-    n_trials = 20
-    logger.info(f"Running {n_trials} trials...")
+    logger.info("Starting optimization...")
+    study.optimize(objective, n_trials=5, show_progress_bar=True)
     
-    study.optimize(objective, n_trials=n_trials, timeout=None)
+    best_trial = study.best_trial
+    logger.info(f"Best trial value: {best_trial.value}")
+    logger.info(f"Best hyperparameters: {best_trial.params}")
     
-    output_path = output_dir / 'best_hyperparameters.json'
-    save_best_hyperparameters(study, str(output_path))
+    output_dir = Path(__file__).parent
+    best_params_file = output_dir / 'best_hyperparameters.json'
     
-    logger.info("Optimization completed!")
+    best_params = best_trial.params
+    best_params['best_val_loss'] = best_trial.value
     
-    logger.info("\nTop 5 trials:")
-    for i, trial in enumerate(study.best_trials[:5]):
-        logger.info(f"{i+1}. Trial {trial.number}: Loss={trial.value:.4f}, Params={trial.params}")
+    with open(best_params_file, 'w') as f:
+        json.dump(best_params, f, indent=4)
+    
+    logger.info(f"Best hyperparameters saved to {best_params_file}")
+    
+    trials_df = study.trials_dataframe()
+    trials_file = output_dir / 'optimization_trials.csv'
+    trials_df.to_csv(trials_file, index=False)
+    logger.info(f"Trials saved to {trials_file}")
 
 if __name__ == '__main__':
     main()
-```
