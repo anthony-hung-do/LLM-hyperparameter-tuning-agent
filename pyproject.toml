@@ -6,5 +6,7 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "anthropic>=0.67.0",
-    "dotenv>=1.2.1"
+    "dotenv>=0.9.9",
+    "pymupdf>=1.23.0",
+    "pydantic>=2.0.0"
 ]
